@@ -1,6 +1,7 @@
 """A small, keyboard-friendly desktop calculator built with Tkinter."""
 
 import ast
+import math
 import operator
 import tkinter as tk
 from tkinter import ttk
@@ -16,25 +17,79 @@ _BINARY_OPERATORS = {
 _UNARY_OPERATORS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 
 
+def _expand_percent(expression: str) -> str:
+    """Rewrite postfix percent as division by 100.
+
+    The operand is the number or parenthesised group immediately before
+    each ``%``, so ``50%`` becomes ``(50/100)`` and ``(50+50)%`` becomes
+    ``((50+50)/100)``. Wrapping the operand in parentheses keeps the
+    surrounding precedence intact: ``200+10%`` is ``200+(10/100)``.
+    """
+    result = expression
+    while "%" in result:
+        index = result.index("%")
+        end = index
+        while end > 0 and result[end - 1] == " ":
+            end -= 1
+        if end == 0:
+            raise ValueError("Unsupported expression")
+        if result[end - 1] == ")":
+            depth = 0
+            start = end - 1
+            while start >= 0:
+                if result[start] == ")":
+                    depth += 1
+                elif result[start] == "(":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                start -= 1
+            if start < 0:
+                raise ValueError("Unsupported expression")
+        elif result[end - 1].isdigit() or result[end - 1] == ".":
+            start = end - 1
+            while start > 0 and (result[start - 1].isdigit() or result[start - 1] == "."):
+                start -= 1
+        else:
+            raise ValueError("Unsupported expression")
+        result = result[:start] + "(" + result[start:end] + "/100)" + result[index + 1:]
+    return result
+
+
 def calculate(expression: str) -> float:
     """Evaluate arithmetic expressions without exposing Python's eval."""
+    if len(expression) > 500:
+        raise ValueError("Expression is too long")
+    expression = _expand_percent(expression.replace("^", "**"))
     tree = ast.parse(expression, mode="eval")
 
-    def visit(node):
+    def visit(node, depth=0):
+        if depth > 100:
+            raise ValueError("Expression is nested too deeply")
         if isinstance(node, ast.Expression):
-            return visit(node.body)
+            return visit(node.body, depth + 1)
         if isinstance(node, ast.Constant) and type(node.value) in (int, float):
             return node.value
         if isinstance(node, ast.BinOp) and type(node.op) in _BINARY_OPERATORS:
-            left, right = visit(node.left), visit(node.right)
-            if isinstance(node.op, ast.Pow) and abs(right) > 1000:
-                raise ValueError("Exponent is too large")
+            left = visit(node.left, depth + 1)
+            right = visit(node.right, depth + 1)
+            if isinstance(node.op, ast.Pow):
+                if abs(right) > 1000:
+                    raise ValueError("Exponent is too large")
+                if left < 0 and not float(right).is_integer():
+                    raise ValueError("Unsupported expression")
+                # Estimate the result's magnitude before computing it, so
+                # nested powers such as (10**1000)**1000 are rejected
+                # instead of building an enormous integer first.
+                if left not in (0, 1, -1) and right > 0:
+                    if right * math.log10(abs(left)) > 100:
+                        raise ValueError("Result is too large")
             result = _BINARY_OPERATORS[type(node.op)](left, right)
-            if abs(result) > 1e100:
+            if isinstance(result, complex) or abs(result) > 1e100:
                 raise ValueError("Result is too large")
             return result
         if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPERATORS:
-            return _UNARY_OPERATORS[type(node.op)](visit(node.operand))
+            return _UNARY_OPERATORS[type(node.op)](visit(node.operand, depth + 1))
         raise ValueError("Unsupported expression")
 
     return visit(tree)
@@ -140,11 +195,9 @@ class Calculator:
             self.expression.set("")
         self.just_evaluated = False
         current = self.expression.get()
-        if value == "%":
-            # Convert the current number to a fraction (e.g. 50% -> 0.5).
-            self.expression.set(current + "/100")
-        else:
-            self.expression.set(current + value)
+        # Percent is a postfix operator handled by calculate(), so the
+        # button and the keyboard behave exactly the same way.
+        self.expression.set(current + value)
         self.answer.set("Ready")
 
     def evaluate(self):
@@ -162,7 +215,7 @@ class Calculator:
         except ZeroDivisionError:
             self.answer.set("Cannot divide by zero")
             self.just_evaluated = False
-        except (SyntaxError, ValueError, OverflowError):
+        except (SyntaxError, ValueError, OverflowError, RecursionError):
             self.answer.set("Check your expression")
             self.just_evaluated = False
 
@@ -172,13 +225,13 @@ class Calculator:
         self.just_evaluated = False
 
     def on_key(self, event):
-        if event.char in "0123456789.+-*/()%":
+        if event.char in "0123456789.+-*/()%^":
             self.just_evaluated = False
         elif event.keysym == "BackSpace":
             self.answer.set("Ready")
 
     def on_root_key(self, event):
-        if event.char in "0123456789.+-*/()%":
+        if event.char in "0123456789.+-*/()%^":
             self.just_evaluated = False
         elif event.keysym in ("Return", "KP_Enter"):
             self.evaluate()
